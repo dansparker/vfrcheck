@@ -7,9 +7,10 @@ Prüft anhand eines Flugplans, wie wahrscheinlich ein Flug unter **VFR-Bedingung
 1. Flugplan in `flights/*.yaml` (Wegpunkte als ICAO-Code oder lat/lon, Abflugzeit, TAS, Reiseflughöhe, persönliche Minima).
 2. Die Strecke wird alle **5 NM** (`sample_nm` im Flugplan) in Stützpunkte zerlegt, jeder bekommt eine ETA. Ensembles (~25 km Gitter) werden alle ~15 NM abgefragt, Gelände/Wolkenschnitt/Wind dicht aus **ICON-D2** (2 km).
 3. Für jeden Punkt werden **Ensemble-Vorhersagen** von [Open-Meteo](https://open-meteo.com) abgefragt (kostenlos):
-   - **ICON-EPS** (DWD, ~40 Member) und **ECMWF-ENS** (~51 Member), zusammen rund 90 Szenarien
-   - Sicht, tiefe Bewölkung, Wolkenbasis (geschätzt über die Taupunktdifferenz), Böen, Niederschlag, CAPE
-4. **Wahrscheinlichkeit** = Anteil der Member, in denen *jeder* Punkt der Strecke die Minima erfüllt.
+   - **ECMWF-ENS** (51 Member): tiefe Bewölkung, Wolkenbasis (geschätzt über die Taupunktdifferenz), Böen, Niederschlag, CAPE
+   - **GEFS** (NOAA, 31 Member): Sicht
+   - ICON-EPS wird nicht verwendet, weil Open-Meteo dafür weder tiefe Bewölkung noch Sicht liefert. Fehlende Werte zählen nie als gutes Wetter.
+4. **Wahrscheinlichkeit** = ((1 − w) · Ensemble + w · ICON) · Sichtfaktor. „Ensemble“ ist der Anteil der ECMWF-Member, in denen *jeder* Punkt der Strecke die Minima erfüllt, der Sichtfaktor der Anteil der GEFS-Member mit ausreichender Sicht (unter der Bedingung, dass die übrigen Kriterien passen).
    Kategorien: ≥80 % GO, ≥50 % MARGINAL, darunter NO-GO.
 5. **Problemstellen**: pro Punkt der Anteil kritischer Member samt Grund (z. B. „Semmering: 35 % kritisch, Ceiling < 1500 ft“).
 6. **METAR/TAF** der Flugplätze (aviationweather.gov) und optional ein **GRAMET**-Querschnitt (autorouter) werden mitgeschickt.
@@ -49,7 +50,7 @@ Nur Nachrichten aus `TELEGRAM_CHAT_ID` werden angenommen.
 - **Steig- und Sinkflug:** Das Höhenprofil startet auf Platzhöhe. Gestiegen wird mit `climb_fpm`; die Steigrate nimmt mit der Dichtehöhe (Höhe und Temperatur aus ICON) bis `ceiling_ft` ab. Zwischen Abschnitten mit verschiedener Höhe wird gestiegen bzw. gesunken, der Sinkflug endet in Platzrundenhöhe über dem Ziel. Gemeldet werden, wo die Reiseflughöhe erreicht wird (TOC) und wo der Sinkflug beginnt (TOD), außerdem eine Warnung, wenn das Gelände auf Kurs nicht mit 500 ft Abstand überstiegen wird, samt nötiger Steigrate. Wolken-, Wind-, Vereisungs- und Luftraumprüfung rechnen mit diesem Profil. Leistungsdaten im Flugplan unter `performance:` (siehe Beispiel); Telegram-Flüge nutzen die Standardwerte (500 fpm, 75 % TAS, 14000 ft).
 - **Windkorrigierte Zeiten:** Groundspeed je Stützpunkt aus dem Wind auf Planhöhe (mit Vorhaltewinkel). Damit werden Ankunftszeiten und Wetterstunden berechnet.
 - **Gelände im Korridor ±5 NM** (Copernicus-DEM 90 m, ~1,25-NM-Raster) als Untergrenze der möglichen Flughöhen. Wird pro Route in `state/terrain/` zwischengespeichert.
-- **ICON in der Wahrscheinlichkeit:** Wahrscheinlichkeit = (1 − w) · Ensemble + w · ICON. Dabei ist w = 35 % bis 48 h vor Abflug (ICON-D2) und 20 % danach. ICON gilt als kritisch, wenn eine BKN/OVC-Schicht unter den Ceiling-Minima liegt oder der Flugweg in bzw. bis zu 500 ft an eine Schicht heranführt. So wird Hochnebel erkannt, den die Ensemble-Schätzung übersieht.
+- **ICON in der Wahrscheinlichkeit:** Gewicht w = 35 % bis 48 h vor Abflug (ICON-D2) und 20 % danach; jenseits von ~7 Tagen fehlen ICON-Daten, dann zählt nur das Ensemble. ICON gilt als kritisch, wenn eine BKN/OVC-Schicht unter den Ceiling-Minima liegt, der Flugweg in bzw. bis zu 500 ft an eine Schicht heranführt oder Böen, Niederschlag bzw. CAPE die Minima überschreiten. So wird Hochnebel erkannt, den die Ensemble-Schätzung übersieht.
 - **Grafik:** Die Ampel oben (grün/gelb/rot) zeigt die kritischen Bereiche mit Grund. Der Flugweg ist in Ampelfarben gezeichnet, die Wolken als Blöcke je Stützpunkt (Grautöne nach Bedeckung), darunter steht eine Lesehilfe.
 - **Wolkenschichten aus ICON-Druckflächen** (Basis/Top). Sie erkennen Hochnebel und Inversionen und begrenzen das Höhenband zusätzlich zur Ensemble-Schätzung. „On top“ wird erwähnt, wenn die Tops unter 9000 ft liegen; dabei VFR-on-top-Regeln und den Rückweg beachten.
 - **Lee-/Rotorturbulenz**, wenn der Wind auf Kammhöhe über Gebirge ≥ 25 kt beträgt. **Föhnindex** aus der Druckdifferenz Bozen − Innsbruck (±4 hPa) für Alpenstrecken.
@@ -68,7 +69,7 @@ Nur Nachrichten aus `TELEGRAM_CHAT_ID` werden angenommen.
 
 ## Hosting: kostenlos mit GitHub Actions
 
-Einen eigenen Server brauchst du nicht. Der Workflow `.github/workflows/check.yml` läuft **alle 10 Minuten auf GitHub** (Telegram-Befehle; alle Flüge werden stündlich geprüft) und speichert den letzten Stand in `state/`.
+Einen eigenen Server brauchst du nicht. Der Workflow `.github/workflows/check.yml` läuft **alle 10 Minuten auf GitHub** (Telegram-Befehle; geplante Flüge werden stündlich geprüft, neue, geänderte oder unvollständig bewertete sofort) und speichert den letzten Stand in `state/`.
 - Öffentliche Repos: Actions sind unbegrenzt kostenlos.
 - Private Repos: 2000 Freiminuten pro Monat. Alle 10 Minuten sind das ca. 4300 Minuten pro Monat, also mehr als die Freiminuten. Für ein privates Repo deshalb im Workflow den Cron auf stündlich (`17 * * * *`) stellen.
 - ⚠️ In einem **öffentlichen** Repo sind deine Flugpläne öffentlich sichtbar. Für den Dauerbetrieb solltest du das Repo auf privat stellen.
@@ -119,7 +120,7 @@ Die Tests laufen ohne Netzwerk und werden bei jeder Codeänderung automatisch au
 ## Grenzen und Haftung
 
 - Die Wolkenbasis wird aus der Taupunktdifferenz am Boden geschätzt. Inversionen und Hochnebel können dabei unterschätzt werden. Die ETA wird ohne Windkorrektur berechnet.
-- Sichtwerte liefert nicht jedes Ensemble-Modell. Fehlende Werte werden ignoriert.
+- Die Sicht stammt aus einem groben Modell (~25–50 km). Talnebel und örtlicher Dunst werden schlecht erfasst; METAR/TAF und Webcams prüfen. Die Gewichtung von ICON ist eine Annahme und noch nicht an vielen Flügen überprüft.
 - Die Geländeuntergrenze nutzt nur die Modellhöhe am Stützpunkt (alle 5 NM, ICON-D2-Gitter ~2 km), nicht den höchsten Grat dazwischen – MEF/Karte prüfen!
 - „Über den Wolken“ (VFR on top) wird nicht vorgeschlagen.
 - GitHub-Cron kann sich verspäten; die Briefing-Mail kommt daher ca. 1–3 h vor Abflug.

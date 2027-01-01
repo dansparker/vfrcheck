@@ -8,6 +8,7 @@ import requests
 
 STATE = Path("state")
 LOG = STATE / "verification.json"
+KEEP = {"verification.json", "airports.json", "telegram.json"}
 WINDOW = dt.timedelta(minutes=45)  # METAR so nah wie möglich an Abflug/Ankunft, max. ±45 min
 
 
@@ -82,6 +83,24 @@ def process():
     if new:
         LOG.write_text(json.dumps(log, indent=1))
     return new
+
+
+def cleanup(stems):
+    """Zustand gelöschter Flüge entfernen; bereits geflogene bleiben bis zur Nachkontrolle. Liefert die Anzahl."""
+    now, n = dt.datetime.now(dt.timezone.utc), 0
+    for f in STATE.glob("*.json"):
+        if f.stem in stems or f.name in KEEP:
+            continue
+        try:
+            st = json.loads(f.read_text())
+        except ValueError:
+            st = {}
+        info = st.get("verify") if isinstance(st, dict) else None
+        if info and not st.get("verified") and dt.datetime.fromisoformat(info["departure"]) <= now:
+            continue
+        f.unlink()
+        n += 1
+    return n
 
 
 def stats():

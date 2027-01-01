@@ -6,10 +6,13 @@ import time
 import requests
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
-# ICON-EPS (DWD, ~40 Member) + ECMWF-ENS (~51 Member)
-MODELS = "icon_seamless_eps,ecmwf_ifs025_ensemble"
-VARS = ["cloud_cover_low", "visibility", "temperature_2m", "dew_point_2m",
-        "wind_gusts_10m", "precipitation", "cape"]
+# Open-Meteo gewichtet Anfragen nach Orten × Variablen × Membern (Gratis-Limit 600/min), deshalb je Modell nur das Nötige.
+# ICON-EPS liefert dort weder tiefe Bewölkung noch Sicht und ist deshalb nicht dabei.
+ENSEMBLES = {
+    "ecmwf": ("ecmwf_ifs025_ensemble", ["cloud_cover_low", "temperature_2m", "dew_point_2m", "wind_gusts_10m",
+                                        "precipitation", "cape"]),                                    # 51 Member
+    "gefs": ("ncep_gefs_seamless", ["visibility", "cloud_cover", "temperature_2m", "dew_point_2m"]),  # 31 Member: Sicht
+}
 
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -21,12 +24,13 @@ CHUNK = 25  # Orte pro Anfrage
 # Zeitfenster (Stunden relativ zu erster/letzter ETA): um den Flug (−3 h … +3 h Alternativen, Windkorrektur)
 # und derselbe Zeitraum am nächsten Tag. Zwei kleine Abfragen statt einer großen (sonst Timeouts).
 WINDOWS = [(-4, 4), (23, 25)]
+ENS_WINDOW = [(-4, 25)]  # Ensembles: wenige Variablen, hier ist eine Abfrage günstiger (Stunden zählen nicht zum Limit)
 
 
 RETRY_WAIT_S = [10, 30]  # Pausen vor dem 2. und 3. Versuch bei Serverfehler/Timeout
 
 
-def _request(url, params, timeout=90):
+def _request(url, params, timeout=45):
     """GET mit Wiederholungen: bei Limit (429) 65 s warten, bei Serverfehler (5xx) oder Timeout bis zu 3 Versuche."""
     for attempt in range(len(RETRY_WAIT_S) + 1):
         last = attempt == len(RETRY_WAIT_S)
@@ -56,29 +60,52 @@ def _get(url, points, params, windows=WINDOWS):
     """Abfrage für viele Orte und Zeitfenster; liefert eine Antwort pro Punkt (Fenster zusammengefügt)."""
     first, last = min(p.eta for p in points), max(p.eta for p in points)
     result = None
-    for lo, hi in windows:
+    for k, (lo, hi) in enumerate(windows):
         start, end = first + dt.timedelta(hours=lo), last + dt.timedelta(hours=hi)
         out = []
-        for i in range(0, len(points), CHUNK):
-            part = points[i:i + CHUNK]
-            data = _request(url, {
-                "latitude": ",".join(f"{p.lat:.4f}" for p in part),
-                "longitude": ",".join(f"{p.lon:.4f}" for p in part),
-                "start_hour": start.strftime("%Y-%m-%dT%H:00"),
-                "end_hour": end.strftime("%Y-%m-%dT%H:00"),
-                "wind_speed_unit": "kn", "timezone": "UTC", **params})
-            out += data if isinstance(data, list) else [data]
+        try:
+            for i in range(0, len(points), CHUNK):
+                part = points[i:i + CHUNK]
+                data = _request(url, {
+                    "latitude": ",".join(f"{p.lat:.4f}" for p in part),
+                    "longitude": ",".join(f"{p.lon:.4f}" for p in part),
+                    "start_hour": start.strftime("%Y-%m-%dT%H:00"),
+                    "end_hour": end.strftime("%Y-%m-%dT%H:00"),
+                    "wind_speed_unit": "kn", "timezone": "UTC", **params})
+                out += data if isinstance(data, list) else [data]
+        except requests.RequestException as e:
+            if k == 0:
+                raise
+            print(f"Zusatz-Zeitfenster (Folgetag) nicht verfügbar: {e}")  # betrifft nur die Alternative „morgen“
+            continue
         result = out if result is None else _merge(result, out)
     return result
 
 
 def ensemble(points):
-    return _get(ENSEMBLE_URL, points, {"hourly": ",".join(VARS), "models": MODELS})
+    """Ensemble-Daten je Punkt; Schlüssel wie 'visibility_member07_gefs'. Fällt GEFS aus, fehlt nur die Sicht."""
+    out = None
+    for tag, (model, variables) in ENSEMBLES.items():
+        try:
+            data = _get(ENSEMBLE_URL, points, {"hourly": ",".join(variables), "models": model}, windows=ENS_WINDOW)
+        except requests.RequestException as e:
+            if out is None:
+                raise
+            print(f"Sichtdaten ({model}) nicht verfügbar: {e}")
+            continue
+        for d in data:
+            d["hourly"] = {k if k == "time" else f"{k}_{tag}": v for k, v in d["hourly"].items()}
+        if out is None:
+            out = data
+        else:
+            for a, b in zip(out, data):
+                a["hourly"].update({k: v for k, v in b["hourly"].items() if k != "time"})
+    return out
 
 
 def section(points):
     """Deterministischer Vertikalschnitt (Wolken, Temperatur, Wind, Höhe je Druckfläche)."""
-    hourly = ["freezing_level_height"] + [f"{v}_{l}hPa" for l in LEVELS
+    hourly = ["freezing_level_height", "wind_gusts_10m", "precipitation", "cape"] + [f"{v}_{l}hPa" for l in LEVELS
                                           for v in ("cloud_cover", "temperature", "geopotential_height",
                                                     "wind_speed", "wind_direction")]
     # Puffer am Ende: ETAs verschieben sich nach der Windkorrektur.

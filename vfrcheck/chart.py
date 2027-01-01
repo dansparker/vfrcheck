@@ -12,10 +12,11 @@ from matplotlib.collections import LineCollection  # noqa: E402
 
 from .section import _uv, cloud_layers, icing_levels, wind_at  # noqa: E402
 
-SHORT = {"Sicht": "Sicht", "Ceiling": "Wolken tief", "Wolkenbasis": "Wolken", "Böen": "Böen",
+SHORT = {"Sicht": "Sicht", "Ceiling": "Wolken tief", "Wolken tief": "Wolken tief", "Wolkenbasis": "Wolken",
+         "Flugweg": "in Wolken", "Böen": "Böen",
          "starker": "Regen", "Gewitter": "Gewitter"}
 GREEN, YELLOW, RED = "#2e9d4a", "#f2b705", "#d62f2f"
-LEVEL_COLOR = [GREEN, YELLOW, RED]
+LEVEL_COLOR = [GREEN, YELLOW, RED, "#9ca3af"]  # grau = keine Daten
 SKY = "#eef5fb"
 BAND = "#fef9c3"       # möglicher Flughöhenbereich: helles Gelb …
 BAND_EDGE = "#ca8a04"  # … mit dunklerem Rand (unterscheidbar vom Ampel-Gelb)
@@ -35,13 +36,16 @@ def risk(points, res, profs, minima):
     out = []
     for p, r, pr in zip(points, res["points"], profs):
         level, why = 0, []
+        if r.get("fail_pct") is None:
+            out.append((3, ["keine Daten"]))
+            continue
         f = r.get("fail_pct") or 0
         if r.get("icon_reasons"):  # ICON sieht Wolken auf dem Flugweg bzw. unter den Minima
             level = 2
-            why += [x.split(" ~")[0] for x in r["icon_reasons"]]
+            why += [_short(x) for x in r["icon_reasons"]]
         if f >= 20:
             level = max(level, 2 if f >= 50 else 1)
-            why += [f"{_short(k)} {v:.0f}%" for k, v in list(r["reasons"].items())[:2]]
+            why += [_short(k) for k, v in r["reasons"].items() if v >= 10][:3]
         if pr is not None:
             if any(abs(z - p.alt_ft) < 1000 for z in icing_levels(pr)):
                 level = max(level, 1)
@@ -69,19 +73,22 @@ def render(fl, points, res, profs, legs, spaces=()):
     # --- Ampelband oben: kritische Bereiche entlang der Strecke ---
     for xi, (level, why) in zip(x, lv):
         axr.axvspan(xi - half, xi + half, color=LEVEL_COLOR[level], lw=0)
-    # Beschriftung je zusammenhängendem gelb/rotem Abschnitt
+    # Beschriftung je zusammenhängendem Abschnitt gleicher Farbe, gekürzt auf die verfügbare Breite
     i = 0
     while i < len(lv):
         if lv[i][0] == 0:
             i += 1
             continue
         j = i
-        while j + 1 < len(lv) and lv[j + 1][0] > 0:
+        while j + 1 < len(lv) and lv[j + 1][0] == lv[i][0]:
             j += 1
-        worst = max(range(i, j + 1), key=lambda k: lv[k][0])
-        txt = ", ".join(dict.fromkeys(w for k in range(i, j + 1) for w in lv[k][1]))
-        axr.text((x[i] + x[j]) / 2, 0.5, txt[:60], ha="center", va="center", fontsize=8, fontweight="bold",
-                 color="white" if lv[worst][0] == 2 else "black")
+        worst = i
+        names = list(dict.fromkeys(w for k in range(i, j + 1) for w in lv[k][1]))
+        room = int(150 * (x[j] - x[i] + 2 * half) / x[-1])
+        while names and len(", ".join(names)) > room:
+            names.pop()
+        axr.text((max(x[i] - half, 0) + min(x[j] + half, x[-1])) / 2, 0.5, ", ".join(names), ha="center", va="center",
+                 fontsize=8, fontweight="bold", color="white" if lv[worst][0] == 2 else "black")
         # Bereich im Schnitt hinterlegen
         ax.axvspan(x[i] - half, x[j] + half, color=LEVEL_COLOR[lv[worst][0]], alpha=0.18, lw=0, zorder=0.5)
         i = j + 1
@@ -200,9 +207,9 @@ def render(fl, points, res, profs, legs, spaces=()):
     ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=5, fontsize=8, frameon=False)
     fig.text(0.01, -0.06,
              "So liest du die Grafik: Oben die Ampel – grün = unkritisch, gelb = Vorsicht (20–50 % der Wetterszenarien "
-             "kritisch oder Vereisung), rot = kritisch (≥ 50 %, ICON-Wolken auf dem Flugweg/zu tief oder zu nah am Gelände).\n"
+             "kritisch oder Vereisung),\nrot = kritisch (≥ 50 %, ICON meldet ein K.-o.-Kriterium oder zu nah am Gelände), grau = keine Daten.\n"
              "Grau = Wolken aus dem ICON-Modell (je dunkler, desto dichter). Gelb = möglicher Höhenbereich zwischen "
-             "Gelände + Abstand und Wolkenbasis. Violett = Wind: Zahl über dem Flugweg = Richtung/Stärke in kt, Fahnen je Höhe (langer Strich 10 kt, kurzer 5 kt, Kreis < 3 kt).",
+             "Gelände + Abstand und Wolkenbasis. \nViolett = Wind: Zahl über dem Flugweg = Richtung/Stärke in kt, Fahnen je Höhe (langer Strich 10 kt, kurzer 5 kt, Kreis < 3 kt).",
              fontsize=8, color="#374151", va="top")
 
     buf = io.BytesIO()

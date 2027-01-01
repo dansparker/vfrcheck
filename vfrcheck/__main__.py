@@ -11,17 +11,19 @@ import os
 import sys
 from pathlib import Path
 
+import requests
+
 from . import airspace, assess, chart, gramet, notify, route, section, site, sun, telegram_bot, verify, weather, webcams
 from . import terrain as terrain_mod
+from .assess import category
 
 STATE_DIR = Path("state")
 ENS_NM = 15  # Abstand der Ensemble-Abfragen
 BRIEFING_BEFORE = dt.timedelta(hours=2)
-BRIEFING_WINDOW = dt.timedelta(minutes=50)  # Toleranz, da der Cron nur stündlich (und oft verspätet) läuft
-
-
-def category(p):
-    return "GO" if p >= 80 else "MARGINAL" if p >= 50 else "NO-GO"
+BRIEFING_WINDOW = dt.timedelta(minutes=50)  # Toleranz, da nur stündlich (und manchmal verspätet) geprüft wird
+MAX_LEAD = dt.timedelta(days=14)  # Ensembles reichen ~15 Tage
+FULL_EVERY = dt.timedelta(minutes=55)       # vollständige Prüfung mit geplanten Flügen …
+FULL_EVERY_IDLE = dt.timedelta(hours=6)     # … und ohne (spart Läufe und Commits)
 
 
 def _ft(v):
@@ -103,10 +105,16 @@ def report(fl, res, metars, legs=(), notes=()):
     p = res["probability"]
     lines = [f"Flug {fl['name']} – Abflug {fl['departure']:%Y-%m-%d %H:%M} UTC, {fl['cruise_alt_ft']} ft",
              f"VFR-Wahrscheinlichkeit: {p:.0f}% ({category(p)})" + (
-                 f" = {100 - res['icon_weight'] * 100:.0f}% Ensemble ({res['probability_ens']:.0f}%, {res['members']} Member)"
-                 f" + {res['icon_weight'] * 100:.0f}% ICON ({'unkritisch' if res['icon_ok'] else 'kritisch'})"
-                 if "probability_ens" in res else f", {res['members']} Ensemble-Member")
-             if p is not None else "Außerhalb des Vorhersagezeitraums (max. ~15 Tage)", ""]
+                 f" aus Ensemble {res['probability_ens']:.0f}% ({res['members']} Member, Gewicht {100 - res['icon_weight'] * 100:.0f}%)"
+                 f" und ICON {'unkritisch' if res['icon_ok'] else 'kritisch'} (Gewicht {res['icon_weight'] * 100:.0f}%)"
+                 if "probability_ens" in res else f" – nur Ensemble ({res['members']} Member), ohne ICON")
+             if p is not None else "Keine Bewertung möglich (zu wenige Wetterdaten für diesen Zeitraum)"]
+    if p is not None:
+        lines.append(f"Sicht ≥ {fl['minima']['vis_m']} m: {res['vis_ok_pct']:.0f}% ({res['vis_members']} GEFS-Member, eingerechnet)"
+                     if res.get("vis_ok_pct") is not None else "⚠ Sicht: keine Vorhersagedaten – nicht bewertet!")
+    if res.get("night"):
+        lines.append("⚠ NACHT: Abflug oder Landung außerhalb der bürgerlichen Dämmerung – kein Tag-VFR")
+    lines.append("")
     lines += altitudes(fl, res)
     if legs:
         lines += leg_lines(legs)
@@ -126,12 +134,29 @@ def report(fl, res, metars, legs=(), notes=()):
     return "\n".join(lines)
 
 
-def _degraded(path):
-    st = STATE_DIR / f"{Path(path).stem}.json"
+def load_state(path):
+    f = STATE_DIR / f"{Path(path).stem}.json"
     try:
-        return json.loads(st.read_text()).get("degraded", False) if st.exists() else False
+        return json.loads(f.read_text()) if f.exists() else {}
     except ValueError:
-        return False
+        return {}
+
+
+def save_state(path, state):
+    STATE_DIR.mkdir(exist_ok=True)
+    (STATE_DIR / f"{Path(path).stem}.json").write_text(json.dumps(state))
+
+
+def is_planned(path):
+    """Liegt der Abflug noch in der Zukunft (oder ist er nicht lesbar – dann soll der Fehler sichtbar werden)?"""
+    dep = route.plan_info(path)[1]
+    return dep is None or dep >= dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)
+
+
+def needs_check(path):
+    """Neuer oder geänderter Flugplan oder letzte Bewertung unvollständig -> nicht auf den Stundenlauf warten."""
+    st = load_state(path)
+    return is_planned(path) and (st.get("plan") != route.plan_info(path)[0] or bool(st.get("degraded")))
 
 
 def optional(what, fn, default):
@@ -144,8 +169,6 @@ def optional(what, fn, default):
 
 
 ALPS = (45.8, 48.2, 5.8, 16.5)  # lat_min, lat_max, lon_min, lon_max
-
-
 ALT_OFFSETS_H = [-3, -2, -1, 1, 2, 3, 24]
 
 
@@ -180,8 +203,10 @@ def alternatives(points, fl, sec, wx, terrain, planned):
         rows.append(row)
     best = None
     if options and planned is not None:
+        # Nur brauchbare Zeiten (≥ 50 %) empfehlen; ist der Flug bei Nacht geplant, ist jede davon besser
+        floor = max(50, planned + 10) if daylight_ok(points) else 50
         prob, _, i = max(options)  # beste Wahrscheinlichkeit, bei Gleichstand die nächstliegende Zeit
-        if prob >= planned + 10:
+        if prob >= floor:
             rows[i]["best"] = best = rows[i]
     return rows, best
 
@@ -261,12 +286,21 @@ def ensemble_for(points, sec, ground_ft=None):
 
 
 def run(path, args, force=False):
-    fl = route.load_flight(path)
-    fl.setdefault("name", Path(path).stem)
     now = dt.datetime.now(dt.timezone.utc)
-    if fl["departure"] < now - dt.timedelta(hours=1):
-        print(f"{fl['name']}: Abflug liegt in der Vergangenheit – übersprungen")
+    if not is_planned(path):
+        print(f"{Path(path).stem}: Abflug liegt in der Vergangenheit – übersprungen")
         return None
+    fl = route.load_flight(path)
+    plan = route.plan_info(path)[0]
+    old = load_state(path)
+    if old.get("plan") not in (None, plan):  # Flugplan geändert: alte Werte (Verlauf, Briefing, Nachkontrolle) verwerfen
+        old = {"replaced": True}
+    if fl["departure"] - now > MAX_LEAD:
+        when = fl["departure"] - MAX_LEAD
+        if not args.dry_run:
+            save_state(path, {"plan": plan})
+        return {"stem": Path(path).stem, "name": fl["name"], "fl": fl, "checked": now, "text": f"{fl['name']}: zu weit in der Zukunft",
+                "info": f"Noch keine Vorhersage – die erste Bewertung kommt ab {when:%d.%m.%Y}."}
     points = route.sample(fl)
     try:
         sec = weather.section(points)
@@ -293,6 +327,7 @@ def run(path, args, force=False):
     wx = ensemble_for(points, sec, ter["point"] if ter else None)
     res = assess.assess(points, wx, fl["minima"], terrain, det_bases)
     section.apply_icon(res, points, profs, fl, sec)
+    res["night"] = not daylight_ok(points)
     alt_lines, altn = optional("Ausweichplatz", lambda: alternate_notes(fl, points), ([], None))
     wps = fl["waypoints"] + ([altn] if altn else [])
     icaos = list(dict.fromkeys(w["icao"] for w in wps if w.get("icao")))
@@ -304,7 +339,9 @@ def run(path, args, force=False):
     alt_rows, alt_best = optional("Alternativen", lambda: alternatives(points, fl, sec, wx, terrain, res["probability"]),
                                   ([], None))
     degraded = ["- ⚠ ICON-Höhenschnitt nicht verfügbar (Open-Meteo) – Wind, Wolken und Vereisung fehlen, "
-                "Wahrscheinlichkeit nur aus den Ensembles. Bitte später erneut prüfen."] if not sec else []
+                "Wahrscheinlichkeit nur aus den Ensembles. Wird automatisch nachgeholt."] if not sec else (
+                    [] if "probability_ens" in res else
+                    ["- ICON reicht noch nicht bis zu diesem Flug (max. ~7 Tage) – Wolkenschichten und Höhenwind folgen später."])
     notes = [("Datenlage:", degraded),
              ("Alternative Abflugzeiten:", alternative_lines(alt_rows, alt_best, res["probability"])),
              ("Ausweichplatz:", alt_lines),
@@ -323,28 +360,31 @@ def run(path, args, force=False):
         g = gramet.fetch(fl, points)
         return [("querschnitt.png", png)] + ([("gramet.png", g)] if g else [])
 
-    state_file = STATE_DIR / f"{Path(path).stem}.json"
-    old = json.loads(state_file.read_text()) if state_file.exists() else {}
     p, old_p = res["probability"], old.get("probability")
     reason = None
     if p is not None and not sec and old_p is not None:
         print("ICON fehlt – keine Änderungsmeldung, Zustand bleibt")  # sonst Fehlalarm durch fehlende Daten
     elif p is not None:
         if old_p is None:
-            reason = "Erste Bewertung"
+            reason = "Flugplan geändert" if old.get("replaced") else "Erste Bewertung"
         elif abs(p - old_p) >= fl["alert"]["delta_pct"]:
             reason = f"Änderung {old_p:.0f}% → {p:.0f}%"
         elif category(p) != category(old_p):
             reason = f"Kategorie {category(old_p)} → {category(p)}"
+    if fl["departure"] <= now:
+        reason = None  # nach dem Abflug keine Änderungsmeldungen mehr
     if (args.force_notify or force) and not reason:
         reason = "Manuell ausgelöst"
 
     if reason and not args.dry_run:
-        subj = f"VFR {fl['name']}: {p:.0f}% {category(p)} ({reason})" if p is not None else f"VFR {fl['name']}"
+        subj = f"VFR {fl['name']}: {'NACHT, ' if res['night'] else ''}" + (
+            f"{p:.0f}% {category(p)} ({reason})" if p is not None else "keine Bewertung möglich")
         print("Gesendet über:", notify.send(subj, text, images()) or "keinen Kanal (nicht konfiguriert)")
-    state = dict(old)
-    state["degraded"] = not sec  # ICON fehlte -> beim nächsten 10-min-Takt erneut prüfen
-    if p is not None and sec:
+    state = {k: v for k, v in old.items() if k not in ("replaced", "error")}
+    state["plan"] = plan
+    # ICON oder Sicht fehlten -> beim nächsten 10-min-Takt erneut prüfen
+    state["degraded"] = not sec or (p is not None and res["vis_ok_pct"] is None)
+    if p is not None and sec and fl["departure"] > now:  # Vorhersage für die Nachkontrolle mit dem Abflug einfrieren
         station = lambda w: (metars.get(w.get("icao"), {}).get("near", (None,))[0]
                              if not metars.get(w.get("icao"), {}).get("metar") else w.get("icao"))
         state["verify"] = {"name": fl["name"], "departure": points[0].eta.isoformat(), "arrival": points[-1].eta.isoformat(),
@@ -367,12 +407,28 @@ def run(path, args, force=False):
             print("Briefing-Mail gesendet")
 
     if state != old and not args.dry_run:
-        STATE_DIR.mkdir(exist_ok=True)
-        state_file.write_text(json.dumps(state))
-    return {"stem": Path(path).stem, "fl": fl, "res": res, "legs": legs, "metars": metars, "text": text,
+        save_state(path, state)
+    return {"stem": Path(path).stem, "name": fl["name"], "fl": fl, "res": res, "legs": legs, "metars": metars, "text": text,
             "png": png, "history": state.get("history", []), "checked": now,
             "altitudes": altitudes(fl, res)[1:-1], "problems": problem_segments(res, legs), "notes": notes,
             "alternatives": alt_rows}
+
+
+def failed(path, e, args):
+    """Fehlgeschlagene Bewertung: auf der Webseite zeigen; Eingabefehler einmal melden, Netzfehler bald wiederholen."""
+    print(f"{path}: Fehler: {e}")
+    temporary = isinstance(e, requests.RequestException)
+    msg = "Wetterdienst gerade nicht erreichbar – wird automatisch wiederholt." if temporary else str(e)
+    stem, old = Path(path).stem, load_state(path)
+    plan, dep = route.plan_info(path)
+    if not args.dry_run:
+        if not temporary and (old.get("error"), old.get("plan")) != (msg, plan):
+            notify.send(f"⚠ vfrcheck: {stem} kann nicht bewertet werden", msg)
+        new = {**old, "degraded": temporary, "error": msg}
+        if not temporary or old.get("plan") in (None, plan):
+            new["plan"] = plan  # Eingabefehler nicht alle 10 min neu versuchen
+        save_state(path, new)
+    return {"stem": stem, "name": stem, "error": msg, "departure": dep, "checked": dt.datetime.now(dt.timezone.utc)}
 
 
 def main():
@@ -397,35 +453,34 @@ def main():
     if args.files:
         files = args.files
     else:
-        # Cron alle 10 min holt Telegram-Befehle; volle Prüfung aller Flüge nur einmal pro Stunde
-        files = sorted(glob.glob("flights/*.yaml"))
-        hourly = False
+        # Der Takt alle 10 min holt Telegram-Befehle. Bewertet wird stündlich (ohne geplante Flüge alle 6 h) und
+        # sofort, sobald ein Flug neu, geändert, angefordert, unvollständig bewertet oder gelöscht ist. Ein Lauf prüft
+        # immer alle geplanten Flüge, damit die Webseite vollständig bleibt.
+        files = [f for f in sorted(glob.glob("flights/*.yaml")) if is_planned(f)]
         now = dt.datetime.now(dt.timezone.utc)
         last = STATE_DIR / "last_full_check.txt"
-        hourly = (os.environ.get("GITHUB_EVENT_NAME") not in ("schedule", "repository_dispatch") or not last.exists()
-                  or payload.get("full")
-                  or now - dt.datetime.fromisoformat(last.read_text().strip()) >= dt.timedelta(minutes=55))
-        if hourly and not args.dry_run:
+        removed = 0 if args.dry_run else verify.cleanup({Path(f).stem for f in glob.glob("flights/*.yaml")})
+        due = not last.exists() or now - dt.datetime.fromisoformat(last.read_text().strip()) >= (
+            FULL_EVERY if files else FULL_EVERY_IDLE)
+        tick = os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "repository_dispatch")
+        if tick and not (due or payload.get("full") or created or forced or removed or any(needs_check(f) for f in files)):
+            print("Nichts zu tun")
+            return
+        if not args.dry_run:
             STATE_DIR.mkdir(exist_ok=True)
             last.write_text(now.isoformat())
-        if not hourly:  # zwischen den Stundenläufen: neue/angeforderte Flüge und solche mit fehlenden ICON-Daten
-            wanted = {str(Path(x)) for x in created | forced}
-            files = [f for f in files if str(Path(f)) in wanted or _degraded(f)]
     summary, results = [], []
-    full = bool(args.files) or hourly
     for f in files:
         try:
             r = run(f, args, force=str(Path(f)) in {str(Path(x)) for x in forced})
             if r:
                 summary.append(r["text"])
                 results.append(r)
-        except Exception as e:
-            print(f"{f}: Fehler: {e}")
-            summary.append(f"{f}: Fehler: {e}")
-            if str(Path(f)) in {str(Path(x)) for x in created | forced}:
-                telegram_bot.reply(f"⚠ {Path(f).stem}: {e}")
-    if full:  # Webseite nur bei vollständigen Läufen neu bauen
-        site.build(results, Path("site"))
+        except Exception as e:  # ein fehlerhafter Flug darf die übrigen nicht aufhalten
+            r = failed(f, e, args)
+            summary.append(f"{r['stem']}: {r['error']}")
+            results.append(r)
+    site.build(results, Path("site"))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
             s.write("\n\n---\n\n".join(f"```\n{t}\n```" for t in summary))

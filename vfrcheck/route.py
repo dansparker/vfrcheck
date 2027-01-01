@@ -1,6 +1,7 @@
 """Flugplan laden, Wegpunkte auflösen und die Strecke in Stützpunkte mit ETA zerlegen."""
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -53,9 +54,34 @@ def load_aircraft(reg):
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
+def plan_info(path):
+    """(Prüfsumme über Flugplan, Routendatei und Flugzeugprofil, Abflug oder None) – ohne Netzwerkzugriff."""
+    path = Path(path)
+    raw = path.read_bytes()
+    try:
+        fl = yaml.safe_load(raw) or {}
+        dep = _parse_time(fl["departure"])
+        extra = [path.parent / str(fl.get("route_file") or fl.get("gpx") or ""), AIRCRAFT / f"{fl.get('aircraft')}.yaml"]
+    except (yaml.YAMLError, KeyError, ValueError, TypeError, AttributeError):
+        dep, extra = None, []
+    # Zeilenenden vereinheitlichen, damit Windows- und GitHub-Kopien dieselbe Prüfsumme haben
+    data = b"".join(p.read_bytes() for p in extra if p.is_file())
+    return hashlib.sha1((raw + data).replace(b"\r\n", b"\n")).hexdigest()[:12], dep
+
+
 def load_flight(path):
     with open(path, encoding="utf-8") as f:
-        fl = yaml.safe_load(f)
+        try:
+            fl = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            mark = getattr(e, "problem_mark", None)
+            raise ValueError("Flugplan ist kein gültiges YAML" + (f" (Zeile {mark.line + 1})" if mark else "")) from e
+    if not isinstance(fl, dict):
+        raise ValueError("Flugplan ist leer oder kein gültiges YAML")
+    for key in ("departure", "cruise_alt_ft"):
+        if fl.get(key) is None:
+            raise ValueError(f"{key} fehlt im Flugplan")
+    fl["name"] = str(fl.get("name") or Path(path).stem)
     if fl.get("aircraft"):  # Werte aus dem Flugzeugprofil, Angaben im Flugplan haben Vorrang
         ac = load_aircraft(fl["aircraft"])
         if not fl.get("tas_kt"):
@@ -69,7 +95,11 @@ def load_flight(path):
     fl["departure"] = _parse_time(fl["departure"])
     if fl.get("gpx") or fl.get("route_file"):
         fl["route"] = parse_route_file(Path(path).parent / (fl.get("route_file") or fl["gpx"]))
+    if len(fl.get("route") or []) < 2:
+        raise ValueError("Die Route braucht mindestens zwei Wegpunkte")
     fl["waypoints"] = [_resolve(w, fl["cruise_alt_ft"]) for w in fl["route"]]
+    if sum(dist_nm(a, b) for a, b in zip(fl["waypoints"], fl["waypoints"][1:])) < 1:
+        raise ValueError("Die Route ist kürzer als 1 NM – für Platzrunden oder Rundflüge Wegpunkte ergänzen")
     return fl
 
 

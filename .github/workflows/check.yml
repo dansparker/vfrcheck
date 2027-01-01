@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths: ["flights/**", "aircraft/**"]  # neuer/geänderter Flugplan -> sofort prüfen (Bot-Commits lösen keinen Lauf aus)
   repository_dispatch:
-    types: [tick]          # externer Takt (z.B. cron-job.org), da GitHub-Cron unzuverlässig ist
+    types: [tick]          # "token-test" der Webseite löst bewusst nichts aus; externer Takt (z.B. cron-job.org), da GitHub-Cron unzuverlässig ist
   workflow_dispatch:
     inputs:
       force_notify:
@@ -25,6 +25,7 @@ concurrency: vfrcheck
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}

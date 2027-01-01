@@ -1,16 +1,16 @@
 """Vertikalschnitt aus Druckflächen-Daten: Wolken, Vereisung, Wind je Streckenabschnitt."""
+import datetime as dt
 import math
 
 import numpy as np
 
-from .assess import M_TO_FT, hour_index
+from .assess import BKN, M_TO_FT, check_surface, hour_index
 from .route import course, dist_nm
 from .weather import LEVELS
 
 ICING_CLOUD = 50        # % Bewölkung auf der Druckfläche
 ICING_T = (-10, 0)      # °C
 LAYER_CLOUD = 50        # % Bedeckung auf einer Druckfläche, ab der sie als Wolkenschicht zählt
-BKN_CLOUD = 62          # ab hier (5/8) zählt eine Schicht als Ceiling bzw. nicht durchfliegbar
 ICON_WEIGHT_SHORT = 0.35  # Gewicht von ICON in der Wahrscheinlichkeit bis 48 h (ICON-D2, 2 km)
 ICON_WEIGHT_LONG = 0.20   # danach (ICON-EU/global)
 ON_TOP_MAX_FT = 10000   # VFR on top nur vorschlagen, wenn die Tops darunter liegen
@@ -34,7 +34,8 @@ def profiles(points, data):
         out.append({"elev_ft": elev * M_TO_FT if elev is not None else None, "z": z, "cloud": np.array(g("cloud_cover"), dtype=float),
                     "temp": np.array(g("temperature"), dtype=float),
                     "ws": np.array(g("wind_speed"), dtype=float), "wd": np.array(g("wind_direction"), dtype=float),
-                    "freezing_ft": fl * M_TO_FT if fl is not None else None})
+                    "freezing_ft": fl * M_TO_FT if fl is not None else None,
+                    "surface": {v: (h.get(v) or [None] * (i + 1))[i] for v in ("wind_gusts_10m", "precipitation", "cape")}})
     return out
 
 
@@ -57,12 +58,14 @@ def wind_at(prof, alt_ft):
 
 def cloud_layers(prof, thresh=LAYER_CLOUD):
     """Wolkenschichten [(Basis, Top, max. Bedeckung)] in ft MSL aus den Druckflächen (nur über Grund)."""
-    o = np.argsort(prof["z"])
-    z, c = prof["z"][o], prof["cloud"][o]
+    ok = ~np.isnan(prof["z"]) & ~np.isnan(prof["cloud"])
+    z, c = prof["z"][ok], prof["cloud"][ok]
+    o = np.argsort(z)
+    z, c = z[o], c[o]
     ground = prof.get("elev_ft") or 0
     layers = []
     for i in range(len(z)):
-        if np.isnan(z[i]) or np.isnan(c[i]) or z[i] < ground or c[i] < thresh:
+        if z[i] < ground or c[i] < thresh:
             continue
         lo = max(ground, (z[i] + z[i - 1]) / 2) if i > 0 else z[i]
         hi = (z[i] + z[i + 1]) / 2 if i < len(z) - 1 else z[i]
@@ -73,15 +76,22 @@ def cloud_layers(prof, thresh=LAYER_CLOUD):
     return [tuple(l) for l in layers]
 
 
+def has_data(prof):
+    """Liefert ICON hier alle Werte für ein Urteil? (Jenseits von ~7 Tagen sind sie leer.)"""
+    return (prof is not None and int((~np.isnan(prof["cloud"]) & ~np.isnan(prof["z"])).sum()) >= 4
+            and all(prof["surface"][v] is not None for v in ("wind_gusts_10m", "precipitation")))
+
+
 def apply_icon(res, points, profs, fl, sec):
-    """ICON-Wolkenschichten in die Bewertung einrechnen (erkennt Hochnebel/Stratus, den die
-    Ensemble-Schätzung über die Taupunktdifferenz oft übersieht).
-    Je Punkt: tiefe BKN/OVC-Schicht unter den Ceiling-Minima oder Flugweg in/nahe einer Schicht = kritisch.
-    Gewicht: ICON-D2-Bereich (<= 48 h) 35 %, danach 20 %. Ergebnis = (1-w)·Ensemble + w·ICON."""
-    if not sec:
+    """ICON als hochaufgelöstes Einzelmodell in die Bewertung einrechnen. Seine Wolkenschichten erkennen Hochnebel,
+    den die Ensemble-Schätzung über die Taupunktdifferenz oft übersieht.
+    Je Punkt kritisch: BKN/OVC-Schicht unter den Ceiling-Minima, Flugweg in/nahe einer Schicht, Böen, Niederschlag, CAPE.
+    Gewicht w: bis 48 h (ICON-D2) 35 %, danach 20 %. Ergebnis = ((1-w)·Ensemble + w·ICON) · Sichtfaktor (GEFS).
+    Ohne vollständige ICON-Daten zählt nur das Ensemble – fehlende Werte sind kein gutes Wetter."""
+    if not sec or not all(has_data(pr) for pr in profs):
         return res
     m = fl["minima"]
-    lead_h = (points[0].eta - fl["departure"].now(points[0].eta.tzinfo)).total_seconds() / 3600
+    lead_h = (points[0].eta - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600
     w = ICON_WEIGHT_SHORT if lead_h <= 48 else ICON_WEIGHT_LONG
     icon_ok = True
     for p, r, pr in zip(points, res["points"], profs):
@@ -89,19 +99,20 @@ def apply_icon(res, points, profs, fl, sec):
         if pr is None or r.get("fail_pct") is None:
             continue
         ground = max(r.get("elev_ft") or 0, pr.get("elev_ft") or 0)
-        layers = [l for l in cloud_layers(pr) if l[2] >= BKN_CLOUD]
+        layers = [l for l in cloud_layers(pr) if l[2] >= BKN]
         if layers and layers[0][0] - ground < m["ceiling_ft_agl"]:
             r["icon_reasons"].append(f"Wolken tief (ICON) ~{max(0, layers[0][0] - ground):.0f} ft AGL")
         elif any(b - m["clearance_ft"] < p.alt_ft < t + m["clearance_ft"] for b, t, _ in layers):
             r["icon_reasons"].append("Flugweg in/nahe Wolken (ICON)")
+        r["icon_reasons"] += [f"{x} (ICON)" for x in check_surface(pr["surface"].get, m)]
         bad = bool(r["icon_reasons"])
         icon_ok &= not bad
-        r["fail_ens"] = r["fail_pct"]
-        r["fail_pct"] = (1 - w) * r["fail_pct"] + w * 100 * bad
+        r["fail_pct"] = 100 * (1 - ((1 - w) * r["ok_core"] + w * (not bad)) * r["vis_factor"])
     res["icon_ok"], res["icon_weight"], res["icon_model"] = icon_ok, w, sec[0].get("model", "ICON")
     if res["probability"] is not None:
-        res["probability_ens"] = res["probability"]
-        res["probability"] = (1 - w) * res["probability"] + w * 100 * icon_ok
+        res["probability_ens"] = res["core_pct"]
+        res["probability"] = ((1 - w) * res["core_pct"] + w * 100 * icon_ok) * (res["vis_ok_pct"] or 0) / 100 \
+            if res["vis_ok_pct"] is not None else (1 - w) * res["core_pct"] + w * 100 * icon_ok
     return res
 
 

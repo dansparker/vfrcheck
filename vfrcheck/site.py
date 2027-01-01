@@ -8,12 +8,10 @@ from pathlib import Path
 
 import yaml
 
+from .assess import category as _cat
+
 REPO = os.environ.get("GITHUB_REPOSITORY", "dansparker/vfrcheck")
 COLORS = {"GO": "var(--go)", "MARGINAL": "var(--marg)", "NO-GO": "var(--nogo)"}
-
-
-def _cat(p):
-    return None if p is None else "GO" if p >= 80 else "MARGINAL" if p >= 50 else "NO-GO"
 
 
 def _spark(history):
@@ -47,7 +45,10 @@ def _raw_flight(r):
         raw = yaml.safe_load((Path("flights") / f"{r['stem']}.yaml").read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
         raw = {}
-    raw["departure"] = r["fl"]["departure"].strftime("%Y-%m-%dT%H:%M")
+    if not isinstance(raw, dict):
+        raw = {}
+    dep = r["fl"]["departure"] if "fl" in r else r.get("departure")
+    raw["departure"] = dep.strftime("%Y-%m-%dT%H:%M") if dep else ""
     return json.dumps(raw, default=str, ensure_ascii=False)
 
 
@@ -71,7 +72,42 @@ def _alt_table(rows):
             f"<tbody>{body}</tbody></table></div></section>")
 
 
+def _actions(r, text):
+    stem = e(r["stem"])
+    return f"""
+  <footer class="actions">
+    <span class="muted small">{text}</span>
+    <span>
+      <button class="ghost" data-act="check" data-stem="{stem}">Jetzt prüfen</button>
+      <button class="ghost" data-act="edit" data-stem="{stem}" data-flight="{e(_raw_flight(r))}">Bearbeiten</button>
+      <button class="ghost danger" data-act="delete" data-stem="{stem}">Löschen</button>
+    </span>
+  </footer>"""
+
+
+def _simple_card(r, cls, badge, msg):
+    """Karte ohne Bewertung: Fehler im Flugplan oder Abflug noch zu weit weg."""
+    return f"""
+<article class="card" id="{e(r['stem'])}">
+  <header><div><h2>{e(r['name'])}</h2><div class="muted">{e(r['stem'])}</div></div>
+    <div class="prob" style="--c:var(--{cls})"><span class="cat">{badge}</span></div></header>
+  <p>{e(msg)}</p>{_actions(r, f"geprüft {r['checked']:%d.%m. %H:%M} UTC")}
+</article>"""
+
+
 def _card(r):
+    if r.get("error"):
+        return _simple_card(r, "nogo", "⚠ nicht bewertet", r["error"])
+    if r.get("info"):
+        return _simple_card(r, "muted", "geplant", r["info"])
+    try:
+        return _full_card(r)
+    except Exception as err:  # eine kaputte Karte darf nicht die ganze Seite verhindern
+        print(f"{r['stem']}: Karte nicht darstellbar: {err!r}")
+        return _simple_card(r, "nogo", "⚠ Anzeigefehler", "Die Karte konnte nicht dargestellt werden.")
+
+
+def _full_card(r):
     fl, res = r["fl"], r["res"]
     p = res["probability"]
     cat = _cat(p)
@@ -97,7 +133,13 @@ def _card(r):
                     + "".join(f"<li{' class=warn' if '⚠' in x else ''}>{_links(x[2:] if x.startswith('- ') else x)}</li>" for x in items)
                     + "</ul></section>" for title, items in r.get("notes", [])
                     if items and not (title.startswith("Alternative") and r.get("alternatives")))
-    wx = "".join(f"<pre>{e(d[k])}</pre>" for d in r["metars"].values() for k in ("metar", "taf") if d.get(k))
+    wx = ""
+    for icao, d in r["metars"].items():
+        if d.get("near"):
+            wx += f"<p class=muted>{e(icao)}: keine eigene Meldung, nächste Station {e(d['near'][0])} ({d['near'][1]:.0f} NM)</p>"
+        wx += "".join(f"<pre>{e(d[k])}</pre>" for k in ("metar", "taf", "near_metar", "near_taf") if d.get(k))
+    vis = (f"Sicht ≥ {fl['minima']['vis_m']} m: {res['vis_ok_pct']:.0f} %" if res.get("vis_ok_pct") is not None
+           else "⚠ Sicht nicht bewertet")
     return f"""
 <article class="card" id="{e(r['stem'])}">
   <header>
@@ -107,9 +149,11 @@ def _card(r):
     </div>
     <div class="prob" style="--c:{COLORS.get(cat, 'var(--muted)')}">
       <span class="num">{f'{p:.0f}%' if p is not None else '–'}</span>
-      <span class="cat">{cat or 'außerhalb Vorhersage'}</span>
+      <span class="cat">{cat or 'keine Daten'}</span>
+      <span class="muted small">{vis}</span>
     </div>
   </header>
+  {'<p class="banner">⚠ NACHT: Abflug oder Landung außerhalb der bürgerlichen Dämmerung – kein Tag-VFR</p>' if res.get('night') else ''}
   {_spark(r['history'])}
   <div class="grid">
     <section><h3>Mögliche Flughöhen</h3><ul>{alts or '<li class=muted>–</li>'}</ul></section>
@@ -124,14 +168,8 @@ def _card(r):
   <h3>Querschnitt</h3>
   <a href="img/{e(r['stem'])}.png?v={r['checked']:%Y%m%d%H%M}"><img src="img/{e(r['stem'])}.png?v={r['checked']:%Y%m%d%H%M}" alt="Vertikalschnitt {e(fl['name'])}" loading="lazy"></a>
   <details><summary>METAR / TAF</summary>{wx or '<p class=muted>keine Daten</p>'}</details>
-  <footer class="actions">
-    <span class="muted small">geprüft {r['checked']:%d.%m. %H:%M} UTC · {res['members']} Ensemble-Member</span>
-    <span>
-      <button class="ghost" data-act="check" data-stem="{e(r['stem'])}">Jetzt prüfen</button>
-      <button class="ghost" data-act="edit" data-stem="{e(r['stem'])}" data-flight="{e(_raw_flight(r))}">Bearbeiten</button>
-      <button class="ghost danger" data-act="delete" data-stem="{e(r['stem'])}">Löschen</button>
-    </span>
-  </footer>
+  {_actions(r, f"geprüft {r['checked']:%d.%m. %H:%M} UTC · {res['members']} ECMWF- + {res['vis_members']} GEFS-Member"
+              + (" + ICON" if "probability_ens" in res else ""))}
 </article>"""
 
 
@@ -141,7 +179,7 @@ FORM = r"""
     <header class="wide"><h2 id="f-title">Neuer Flug</h2><button type="button" class="ghost" data-close>✕</button></header>
     <label>Name <input name="name" placeholder="LOWW-LOWG" required></label>
     <label>Abflug (UTC) <input name="dep" type="datetime-local" required></label>
-    <label>Höhe ft <input name="alt" type="number" value="4500" step="500" required></label>
+    <label>Höhe ft <input name="alt" type="number" value="4500" step="100" min="500" required></label>
     <label>TAS kt <input name="tas" type="number" placeholder="100 bzw. aus Flugzeugprofil"></label>
     <label>Flugzeug (Kennzeichen) <input name="aircraft" placeholder="D-EABC, optional" pattern="[A-Za-z]{1,2}-[A-Za-z0-9]{2,5}"></label>
     <label>Ausweichplatz <input name="alternate" placeholder="ICAO, optional" pattern="[A-Za-z]{2}[A-Za-z0-9]{2}"></label>
@@ -149,19 +187,19 @@ FORM = r"""
       <textarea name="route" rows="4" placeholder="LOWW&#10;47.84,16.22,Wiener Neustadt&#10;LOWG"></textarea></label>
     <label class="wide"><span>… oder Routendatei: GPX, Garmin (.fpl) oder SkyDemon (.flightplan)</span>
       <input name="gpxfile" type="file" accept=".gpx,.fpl,.flightplan"><span id="gpx-keep" class="small" hidden></span></label>
-    <details class="wide"><summary>Minima</summary>
+    <details class="wide"><summary>Minima (leer = Flugzeugprofil bzw. Standard)</summary>
       <div class="row">
-        <label>Sicht m <input name="vis_m" type="number" value="5000"></label>
-        <label>Ceiling ft AGL <input name="ceiling_ft_agl" type="number" value="1500"></label>
-        <label>Max. Böen kt <input name="max_gust_kt" type="number" value="25"></label>
-        <label>Geländeabstand ft <input name="terrain_clearance_ft" type="number" value="1000"></label>
+        <label>Sicht m <input name="vis_m" type="number" placeholder="5000"></label>
+        <label>Ceiling ft AGL <input name="ceiling_ft_agl" type="number" placeholder="1500"></label>
+        <label>Max. Böen kt <input name="max_gust_kt" type="number" placeholder="25"></label>
+        <label>Geländeabstand ft <input name="terrain_clearance_ft" type="number" placeholder="1000"></label>
       </div></details>
-    <details class="wide"><summary>Flugzeugleistung</summary>
+    <details class="wide"><summary>Flugzeugleistung (leer = Flugzeugprofil bzw. Standard)</summary>
       <div class="row">
-        <label>Steigrate fpm <input name="climb_fpm" type="number" value="500"></label>
+        <label>Steigrate fpm <input name="climb_fpm" type="number" placeholder="500"></label>
         <label>Steig-TAS kt <input name="climb_tas_kt" type="number" placeholder="75 % TAS"></label>
-        <label>Sinkrate fpm <input name="descent_fpm" type="number" value="500"></label>
-        <label>Dienstgipfelhöhe ft <input name="ceiling_ft" type="number" value="14000"></label>
+        <label>Sinkrate fpm <input name="descent_fpm" type="number" placeholder="500"></label>
+        <label>Dienstgipfelhöhe ft <input name="ceiling_ft" type="number" placeholder="14000"></label>
       </div></details>
     <button class="wide" type="submit" id="f-submit">Flug anlegen und prüfen</button>
     <p class="muted small wide">Oder per Telegram: <code>/flug LOWW LOWG 12.12. 08:00 4500</code></p>
@@ -228,9 +266,21 @@ async function deleteFile(path, message) {
 const runNow = check => gh('/dispatches', {method: 'POST',
   body: JSON.stringify({event_type: 'tick', client_payload: {full: true, check}})});
 
+// Neu laden, sobald eine neue Version der Seite online ist – aber nie, während ein Formular offen ist
+const stand = html => (html.match(/data-stand="([^"]+)"/) || [])[1];
+async function reloadIfNew() {
+  if (document.querySelector('dialog[open]')) return;
+  try {
+    const html = await (await fetch(`./?t=${Date.now()}`, {cache: 'no-store'})).text();
+    if (stand(html) && stand(html) !== document.body.dataset.stand) location.reload();
+  } catch (e) {}
+}
+setInterval(reloadIfNew, 300000);
+let fastPoll;
 function reloadSoon() {
-  toast('Lauf gestartet – die Seite aktualisiert sich in etwa 3 Minuten.');
-  setTimeout(() => location.reload(), 180000);
+  toast('Lauf gestartet – das Ergebnis erscheint hier automatisch in etwa 2 Minuten.');
+  clearInterval(fastPoll); fastPoll = setInterval(reloadIfNew, 15000);
+  setTimeout(() => clearInterval(fastPoll), 900000);
 }
 
 const readBase64 = file => new Promise((res, rej) => {
@@ -241,33 +291,45 @@ $('#f').addEventListener('submit', async ev => {
   ev.preventDefault();
   const form = ev.target, d = Object.fromEntries(new FormData(form));
   const gpx = form.gpxfile.files[0];
+  let bad = '';
+  const num = (v, max) => /^-?\d+(\.\d+)?$/.test(v) && Math.abs(v) <= max;
   const route = d.route.split('\n').map(s => s.trim()).filter(Boolean).map(l => {
     const p = l.split(',').map(s => s.trim());
-    if (p.length === 1) return '  - ' + p[0].toUpperCase();
+    if (p.length === 1) {
+      if (!/^[A-Za-z]{2}[A-Za-z0-9]{2}$/.test(p[0])) bad = bad || l;
+      return '  - ' + p[0].toUpperCase();
+    }
+    if (!num(p[0], 90) || !num(p[1], 180) || (p[3] && !num(p[3], 30000)) || p.length > 4) bad = bad || l;
     let s = `  - {lat: ${p[0]}, lon: ${p[1]}`;
-    if (p[2]) s += `, name: "${p[2].replace(/"/g, '')}"`;
+    if (p[2]) s += `, name: ${JSON.stringify(p[2])}`;
     if (p[3]) s += `, alt_ft: ${p[3]}`;
     return s + '}';
   });
+  if (bad) { toast(`Wegpunkt nicht verstanden: „${bad}“ – erwartet ICAO-Code (LOWW) oder 47.84,16.22,Name,Höhe`, false); return; }
+  if (new Date(d.dep + ':00Z') < Date.now()) { toast('Der Abflug liegt in der Vergangenheit (Zeit ist UTC).', false); return; }
   const old = form._raw || null;  // gesetzt im Bearbeiten-Modus
   const keepGpx = old && (old.route_file || old.gpx) && !gpx && route.length < 2 ? (old.route_file || old.gpx) : null;
   if (!gpx && !keepGpx && route.length < 2) { toast('Mindestens zwei Wegpunkte oder eine GPX-Datei angeben.', false); return; }
   const stem = old ? form._stem
     : d.dep.slice(0, 16).replace(/[-:T]/g, '').replace(/^(\d{8})/, '$1-') + '-' + d.name.replace(/[^A-Za-z0-9]+/g, '-');
-  const PERF = ['climb_fpm', 'climb_tas_kt', 'descent_fpm', 'ceiling_ft'];
-  const perfExtra = Object.entries((old && old.performance) || {}).filter(([k]) => !PERF.includes(k));
+  // Nur ausgefüllte Werte schreiben (sonst würden Standardwerte das Flugzeugprofil überstimmen), Zusatzfelder erhalten
+  const block = (name, keys) => {
+    const extra = Object.entries((old && old[name]) || {}).filter(([k]) => !keys.includes(k));
+    const lines = [...keys.filter(k => d[k]).map(k => [k, d[k]]), ...extra].map(([k, v]) => `  ${k}: ${v}`);
+    return lines.length ? [name + ':', ...lines] : [];
+  };
   const known = ['name', 'departure', 'tas_kt', 'cruise_alt_ft', 'route', 'gpx', 'route_file', 'minima', 'performance',
                  'aircraft', 'alternate'];
   const ext = gpx ? gpx.name.slice(gpx.name.lastIndexOf('.')).toLowerCase() : '';
   if (!d.tas && !d.aircraft) d.tas = '100';  // Standard-TAS, wenn weder TAS noch Flugzeug angegeben
   const extras = Object.entries(old || {}).filter(([k]) => !known.includes(k)).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
-  const yaml = [`name: ${d.name}`, `departure: ${d.dep}:00Z   # UTC`, `cruise_alt_ft: ${d.alt}`,
+  const yaml = [`name: ${JSON.stringify(d.name)}`, `departure: ${d.dep}:00Z   # UTC`, `cruise_alt_ft: ${d.alt}`,
     ...(d.tas ? [`tas_kt: ${d.tas}`] : []),
     ...(d.aircraft ? [`aircraft: ${d.aircraft.toUpperCase()}`] : []),
     ...(d.alternate ? [`alternate: ${d.alternate.toUpperCase()}`] : []),
     gpx ? `route_file: ${stem}${ext}` : keepGpx ? `route_file: ${keepGpx}` : 'route:\n' + route.join('\n'),
-    'minima:', ...['vis_m', 'ceiling_ft_agl', 'max_gust_kt', 'terrain_clearance_ft'].map(k => `  ${k}: ${d[k]}`),
-    'performance:', ...PERF.filter(k => d[k]).map(k => `  ${k}: ${d[k]}`), ...perfExtra.map(([k, v]) => `  ${k}: ${v}`),
+    ...block('minima', ['vis_m', 'ceiling_ft_agl', 'max_gust_kt', 'terrain_clearance_ft']),
+    ...block('performance', ['climb_fpm', 'climb_tas_kt', 'descent_fpm', 'ceiling_ft']),
     ...extras
   ].join('\n') + '\n';
   const btn = form.querySelector('[type=submit]'); btn.disabled = true;
@@ -286,7 +348,8 @@ $('#s').addEventListener('submit', ev => {
 $('#forget').addEventListener('click', () => { setToken(''); $('#s').token.value = ''; toast('Token entfernt.'); });
 $('#testtoken').addEventListener('click', async () => {
   const v = $('#s').token.value.trim(); if (v) setToken(v);
-  try { await gh('/contents/flights'); toast('Token gültig – Zugriff auf ' + REPO + ' ok.'); }
+  // Ein Ereignis ohne Empfänger: prüft echte Schreibrechte, löst aber keinen Lauf aus
+  try { await gh('/dispatches', {method: 'POST', body: JSON.stringify({event_type: 'token-test'})}); toast('Token gültig – Schreibrechte vorhanden.'); }
   catch (e) { toast(e.message, false); }
 });
 function resetForm() {
@@ -392,6 +455,8 @@ button:disabled{opacity:.5;cursor:wait}.ghost{background:transparent;color:var(-
 dialog{max-width:760px;width:calc(100% - 32px);color:var(--fg)}dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog header{display:flex;justify-content:space-between;align-items:center}dialog header button{padding:4px 10px}
 .pending{opacity:.75;border-style:dashed}
+.banner{background:var(--nogo);color:#fff;font-weight:600;padding:8px 12px;border-radius:8px;margin:10px 0 0}
+.prob span{display:block}
 table.alt{width:auto}table.alt .pv{color:var(--c);font-weight:700;text-align:right}
 table.alt tr.planned td{font-weight:700;background:var(--bg)}table.alt tr.best td{background:color-mix(in srgb,var(--go) 12%,transparent)}
 #toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);padding:10px 16px;border-radius:10px;color:#fff;max-width:calc(100% - 32px);z-index:10}
@@ -412,27 +477,32 @@ def _verification():
 def build(results, out):
     (out / "img").mkdir(parents=True, exist_ok=True)
     for r in results:
-        (out / "img" / f"{r['stem']}.png").write_bytes(r["png"])
-    results = sorted(results, key=lambda r: r["fl"]["departure"])
+        if r.get("png"):
+            (out / "img" / f"{r['stem']}.png").write_bytes(r["png"])
+    far = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+    dep = lambda r: (r["fl"]["departure"] if "fl" in r else r.get("departure")) or far
+    results = sorted(results, key=dep)
     chips = ""
     for r in results:
-        p = r["res"]["probability"]
-        chips += (f'<a class="chip" href="#{e(r["stem"])}" style="--c:{COLORS.get(_cat(p), "var(--muted)")}">'
-                  f'{e(r["fl"]["name"])} <span class="muted">{r["fl"]["departure"]:%d.%m. %H:%MZ}</span>'
-                  f'<b>{"–" if p is None else f"{p:.0f}%"}</b></a>')
+        p = r["res"]["probability"] if "res" in r else None
+        night = r.get("res", {}).get("night")
+        color = "var(--nogo)" if night or r.get("error") else COLORS.get(_cat(p), "var(--muted)")
+        chips += (f'<a class="chip" href="#{e(r["stem"])}" style="--c:{color}">'
+                  f'{e(r["name"])} <span class="muted">{"" if dep(r) is far else f"{dep(r):%d.%m. %H:%MZ}"}</span>'
+                  f'<b>{"⚠" if r.get("error") else "Nacht" if night else "–" if p is None else f"{p:.0f}%"}</b></a>')
     now = dt.datetime.now(dt.timezone.utc)
     body = "".join(_card(r) for r in results) or '<p class="muted">Keine geplanten Flüge.</p>'
     html = f"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>vfrcheck</title><meta http-equiv="refresh" content="900"><style>{CSS}</style></head>
-<body><main>
+<title>vfrcheck</title><style>{CSS}</style></head>
+<body data-stand="{now:%Y%m%d%H%M%S}"><main>
 <div class="top"><div><h1>vfrcheck</h1><span class="muted small">Stand {now:%d.%m.%Y %H:%M} UTC · aktualisiert stündlich</span></div>
   <span class="row2"><button data-open="#dlg-neu">+ Neuer Flug</button><button class="ghost" data-open="#dlg-set" title="Einstellungen">⚙</button></span></div>
 <nav class="overview">{chips}</nav>
 <div id="flights">{body}</div>
 {FORM.replace('__REPO__', REPO)}
 {_verification()}
-<p class="muted small">Ensemble-Daten: Open-Meteo (ICON-EPS, ECMWF-ENS), Schnitt: ICON-D2; METAR/TAF: aviationweather.gov.
+<p class="muted small">Ensemble-Daten: Open-Meteo (ECMWF für Wolken, Böen, Niederschlag; GEFS für die Sicht), Schnitt: ICON; METAR/TAF: aviationweather.gov.
 Kein Ersatz für ein offizielles Briefing – die Entscheidung trifft der PIC.</p>
 </main></body></html>"""
     (out / "index.html").write_text(html, encoding="utf-8")
