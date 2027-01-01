@@ -1,7 +1,0 @@
-name: ZZ-Test-falsch
-departure: 2027-01-03T10:00:00Z
-cruise_alt_ft: 4500
-tas_kt: 100
-route:
-  - LOWW
-  - QQ9Z
